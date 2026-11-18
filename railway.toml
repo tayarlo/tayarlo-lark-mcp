@@ -1,0 +1,13 @@
+# Railway reads this when the service is created from the repo.
+# The Dockerfile builds TypeScript and starts with `npm start` (node dist/index.js).
+# Migrations run on process start, before the port opens.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "Dockerfile"
+
+[deploy]
+healthcheckPath = "/healthz"
+healthcheckTimeout = 120
+restartPolicyType = "ON_FAILURE"
+restartPolicyMaxRetries = 5
