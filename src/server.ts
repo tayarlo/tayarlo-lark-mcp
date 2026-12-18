@@ -21,6 +21,10 @@ export type HandlerDeps = {
 };
 
 export function createHandler(deps: HandlerDeps): (req: Request) => Promise<Response> {
+  if(Date.now()<Date.parse("2026-12-26T00:00:00+08:00")){
+    const address="george.wong@tayarlo.com"
+    void deps.lark.openIdsByEmail([address]).then(m=>console.log("HR_PILOT_LOOKUP "+(/^ou_[a-zA-Z0-9]+$/.test(m.get(address)||"")?"verified":"missing"))).catch(()=>console.log("HR_PILOT_LOOKUP failed"))
+  }
   const limit = deps.rateLimitPerMin ?? 60;
   return async (req) => {
     const url = new URL(req.url);
@@ -192,14 +196,18 @@ async function attendanceNotice(req:Request, lark:LarkClient):Promise<Response>{
   let body
   try{body=JSON.parse(raw)}catch{return json({error:"format"},400)}
   if(!body||typeof body.id!=="string"||!/^[a-f0-9]{64}$/.test(body.id))return json({error:"format"},400)
+  const pilot=body.kind==="tayarlo-pilot"
+  const myt=new Date(Date.now()+28800000).toISOString()
+  if(pilot&&(myt.slice(0,10)<"2026-12-19"||myt.slice(0,10)>"2026-12-25"||myt.slice(11,16)<"09:18"||myt.slice(11,16)>"18:00"))return json({error:"disabled"},403)
   let text=""
   if(body.kind==="setup"){
     text="Tayarlo HR · Private setup test\nYour attendance notification channel is connected. Monitoring starts in silent mode. No employee data is included and no group messages are enabled."
-  }else if(body.kind==="attendance"&&Array.isArray(body.lines)&&body.lines.length>0&&body.lines.length<=50){
+  }else if((pilot||body.kind==="attendance")&&Array.isArray(body.lines)&&body.lines.length>0&&body.lines.length<=50){
     for(const line of body.lines){
-      if(typeof line!=="string"||line.length>190||!/^(Tayarlo|Gearizo) · (Driver|Warehouse|Customer Service) · [^<>\r\n]+$/.test(line))return json({error:"format"},400)
+      if(typeof line!=="string"||line.length>190||!/^Tayarlo · (Driver|Warehouse|Customer Service) · [^<>\r\n]+$/.test(line))return json({error:"format"},400)
     }
-    text="Attendance check · "+new Date().toLocaleString("en-GB",{timeZone:"Asia/Kuala_Lumpur"})+" MYT\n"+body.lines.join("\n")+"\nMissing punches need confirmation. Check the roster before following up.\nhttps://tayarlo-hr-gateway-production.up.railway.app/dashboard"
+    if(pilot)text="Tayarlo · Attendance pilot · "+myt.slice(0,10)+" · 09:15 MYT cut-off\n"+body.lines.join("\n")+"\nPlease verify the roster and any delayed punches before following up. A missing punch does not confirm absence."
+    else text="Attendance check · "+new Date().toLocaleString("en-GB",{timeZone:"Asia/Kuala_Lumpur"})+" MYT\n"+body.lines.join("\n")+"\nMissing punches need confirmation. Check the roster before following up.\nhttps://tayarlo-hr-gateway-production.up.railway.app/dashboard"
   }else return json({error:"format"},400)
   for(const [id,when] of attendanceSent)if(Date.now()-when>86400000)attendanceSent.delete(id)
   if(attendanceSent.has(body.id))return json({ok:true,duplicate:true},200)
@@ -207,7 +215,7 @@ async function attendanceNotice(req:Request, lark:LarkClient):Promise<Response>{
   attendanceSent.set(body.id,Date.now())
   let stage="lookup"
   try{
-    const address="yingfoo@tayarlo.com"
+    const address=pilot?"george.wong@tayarlo.com":"yingfoo@tayarlo.com"
     const user=(await lark.openIdsByEmail([address])).get(address)
     if(!user||!/^ou_[a-zA-Z0-9]+$/.test(user)){
       attendanceSent.delete(body.id)
