@@ -1,3 +1,4 @@
+import {createHmac,timingSafeEqual} from "node:crypto";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
@@ -24,6 +25,7 @@ export function createHandler(deps: HandlerDeps): (req: Request) => Promise<Resp
   return async (req) => {
     const url = new URL(req.url);
     if (req.method === "GET" && url.pathname === "/healthz") return health(deps.store);
+    if (req.method === "POST" && url.pathname === "/hr/private-notice") return attendanceNotice(req,deps.lark);
     if (url.pathname !== "/mcp") return json({ error: "not_found" }, 404);
     if (req.method !== "POST" && req.method !== "GET" && req.method !== "DELETE") {
       return json({ error: "method_not_allowed" }, 405);
@@ -176,4 +178,47 @@ async function readBody(req: IncomingMessage): Promise<Buffer> {
     chunks.push(buf);
   }
   return Buffer.concat(chunks);
+}
+
+// One-way attendance notices. No user-provided recipient, group, webhook or arbitrary text.
+const attendanceSent = new Map<string, number>()
+async function attendanceNotice(req:Request, lark:LarkClient):Promise<Response>{
+  const secret=process.env.HR_RELAY_KEY
+  if(!secret||secret.length!==64)return json({error:"disabled"},503)
+  const raw=await req.text(), stamp=req.headers.get("x-hr-time")||"", sig=req.headers.get("x-hr-signature")||""
+  if(raw.length>8000||!/^\d{13}$/.test(stamp)||Math.abs(Date.now()-Number(stamp))>90000||!/^[a-f0-9]{64}$/.test(sig))return json({error:"denied"},403)
+  const mac=createHmac("sha256",secret).update(stamp+"."+raw).digest()
+  if(!timingSafeEqual(mac,Buffer.from(sig,"hex")))return json({error:"denied"},403)
+  let body
+  try{body=JSON.parse(raw)}catch{return json({error:"format"},400)}
+  if(!body||typeof body.id!=="string"||!/^[a-f0-9]{64}$/.test(body.id))return json({error:"format"},400)
+  let text=""
+  if(body.kind==="setup"){
+    text="Tayarlo HR · Private setup test\nYour attendance notification channel is connected. Monitoring starts in silent mode. No employee data is included and no group messages are enabled."
+  }else if(body.kind==="attendance"&&Array.isArray(body.lines)&&body.lines.length>0&&body.lines.length<=50){
+    for(const line of body.lines){
+      if(typeof line!=="string"||line.length>190||!/^(Tayarlo|Gearizo) · (Driver|Warehouse|Customer Service) · [^<>\r\n]+$/.test(line))return json({error:"format"},400)
+    }
+    text="Attendance check · "+new Date().toLocaleString("en-GB",{timeZone:"Asia/Kuala_Lumpur"})+" MYT\n"+body.lines.join("\n")+"\nMissing punches need confirmation. Check the roster before following up.\nhttps://tayarlo-hr-gateway-production.up.railway.app/dashboard"
+  }else return json({error:"format"},400)
+  for(const [id,when] of attendanceSent)if(Date.now()-when>86400000)attendanceSent.delete(id)
+  if(attendanceSent.has(body.id))return json({ok:true,duplicate:true},200)
+  if(attendanceSent.size>300)return json({error:"limit"},429)
+  attendanceSent.set(body.id,Date.now())
+  let stage="lookup"
+  try{
+    const address="yingfoo@tayarlo.com"
+    const user=(await lark.openIdsByEmail([address])).get(address)
+    if(!user||!/^ou_[a-zA-Z0-9]+$/.test(user)){
+      attendanceSent.delete(body.id)
+      return json({error:"owner_not_found"},422)
+    }
+    stage="send"
+    await lark.sendMessage({receiveId:user,receiveIdType:"open_id",text})
+    console.log("HR_NOTICE_V1 accepted "+body.kind)
+    return json({ok:true},200)
+  }catch{
+    attendanceSent.delete(body.id)
+    return json({error:stage+"_failed"},502)
+  }
 }
